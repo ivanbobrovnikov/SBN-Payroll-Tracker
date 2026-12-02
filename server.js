@@ -20,7 +20,7 @@ app.use(express.static(path.join(__dirname, "public"), { setHeaders: (res, f) =>
 const PORT = process.env.PORT || 3500;
 const DATA_DIR = process.env.DATA_DIR || __dirname;
 const DATA_FILE = path.join(DATA_DIR, "data.json");
-const BUILD = "2026-12-02-payroll-66";
+const BUILD = "2026-12-02-payroll-67";
 
 // ---------- storage ----------
 const newId = () => crypto.randomBytes(8).toString("hex");
@@ -172,6 +172,10 @@ async function peoplePay(periodId) {
   const period0 = first ? first.period : null, bonusRows = period0 ? (db.bonuses || []).filter((b) => b.periodId === period0.id).map((b) => ({ id: b.id, personKey: b.personKey, personName: b.personName, amount: b.amount, reason: b.reason, note: b.note || "", matched: false })) : [];
   people.forEach((p) => { const mine = bonusRows.filter((b) => b.personKey === p.key); mine.forEach((b) => { b.matched = true; }); p.bonuses = mine; p.bonus = cents(mine.reduce((t, b) => t + b.amount, 0)); p.combined.bonus = p.bonus; p.combined.total = cents(p.combined.total + p.bonus); });
   const bonusTotal = cents(bonusRows.reduce((t, b) => t + b.amount, 0)), unmatchedTotal = cents(bonusRows.filter((b) => !b.matched).reduce((t, b) => t + b.amount, 0));
+  // Deductions work the same way as bonuses (typed in here, per person and pay period) but come OFF the combined check.
+  const deductionRows = period0 ? (db.deductions || []).filter((b) => b.periodId === period0.id).map((b) => ({ id: b.id, personKey: b.personKey, personName: b.personName, amount: b.amount, reason: b.reason, note: b.note || "", matched: false })) : [];
+  people.forEach((p) => { const mine = deductionRows.filter((b) => b.personKey === p.key); mine.forEach((b) => { b.matched = true; }); p.deductions = mine; p.deduction = cents(mine.reduce((t, b) => t + b.amount, 0)); p.combined.deduction = p.deduction; p.combined.total = cents(p.combined.total - p.deduction); });
+  const deductionTotal = cents(deductionRows.reduce((t, b) => t + b.amount, 0)), unmatchedDeductions = cents(deductionRows.filter((b) => !b.matched).reduce((t, b) => t + b.amount, 0));
   people.sort((a, b) => b.locationCount - a.locationCount || b.combined.total - a.combined.total || a.name.localeCompare(b.name));
   const roleOrder = { manager: 0, tech: 1 };
   const byLocation = locs.map((l) => { const list = l.data ? (l.data.people || []).slice().sort((a, b) => (roleOrder[a.role] ?? 2) - (roleOrder[b.role] ?? 2) || a.name.localeCompare(b.name)).map((p) => ({ ...p, name: nice(p.name) })) : [];
@@ -181,7 +185,7 @@ async function peoplePay(periodId) {
   const cur = first && first.containingIndex >= 0 ? first.periods[first.containingIndex] : null, prev = first && first.containingIndex > 0 ? first.periods[first.containingIndex - 1] : null;
   const noticesFrom = (prev || cur || {}).start || null, viewingOld = !!(noticesFrom && first && first.period && first.period.end < noticesFrom);
   const windowed = (e) => { if (!noticesFrom) return { ...e, hiddenWarnings: [] }; const shown = [], hidden = []; (e.warnings || []).forEach((w) => ((viewingOld || (w.code === "corrections" && w.periodEnd && w.periodEnd < noticesFrom)) ? hidden : shown).push(w)); return { ...e, warnings: shown, hiddenWarnings: hidden }; };
-  return { latestShopBuild: LATEST_SHOP, noticesFrom, viewingOld, byLocation: byLocation.map(windowed), period: first ? first.period : null, periods: first ? first.periods : [], containingIndex: first ? first.containingIndex : -1, locations: locs.map(statusOf).map(windowed), people, grandTotal: cents(people.reduce((t, p) => t + p.combined.total, 0) + unmatchedTotal), bonuses: bonusRows, bonusTotal, bonusReasons: BONUS_REASONS };
+  return { latestShopBuild: LATEST_SHOP, noticesFrom, viewingOld, byLocation: byLocation.map(windowed), period: first ? first.period : null, periods: first ? first.periods : [], containingIndex: first ? first.containingIndex : -1, locations: locs.map(statusOf).map(windowed), people, grandTotal: cents(people.reduce((t, p) => t + p.combined.total, 0) + unmatchedTotal - unmatchedDeductions), bonuses: bonusRows, bonusTotal, bonusReasons: BONUS_REASONS, deductions: deductionRows, deductionTotal, deductionReasons: DEDUCTION_REASONS };
 }
 app.get("/api/pay/people", requireOwner, async (req, res) => res.json(await peoplePay(String(req.query.periodId || ""))));
 
@@ -212,9 +216,9 @@ async function runReview(periodId) {
     return { ...common, status: "ready", reason: "" };
   });
   const stop = shops.filter((x) => ["needs_update", "unreachable", "not_over", "blocked", "not_runnable"].includes(x.status)), ready = shops.filter((x) => x.status === "ready");
-  const bonuses = (db.bonuses || []).filter((b) => b.periodId === periodId), period = (shops.find((x) => x.period) || {}).period || null;
+  const bonuses = (db.bonuses || []).filter((b) => b.periodId === periodId), deductions = (db.deductions || []).filter((b) => b.periodId === periodId), period = (shops.find((x) => x.period) || {}).period || null;
   const fingerprint = require("crypto").createHash("sha1").update(JSON.stringify(shops.map((x) => [x.locationId, x.status, x.fingerprint || null]))).digest("hex");
-  return { period, shops, canRun: !stop.length && ready.length > 0, blockers: stop.map((x) => x.reason), readyCount: ready.length, bonus: { count: bonuses.length, total: cents(bonuses.reduce((t, b) => t + b.amount, 0)) }, fingerprint };
+  return { period, shops, canRun: !stop.length && ready.length > 0, blockers: stop.map((x) => x.reason), readyCount: ready.length, bonus: { count: bonuses.length, total: cents(bonuses.reduce((t, b) => t + b.amount, 0)) }, deduction: { count: deductions.length, total: cents(deductions.reduce((t, b) => t + b.amount, 0)) }, fingerprint };
 }
 app.get("/api/pay/run-review", requireOwner, async (req, res) => { const id = String(req.query.periodId || ""); if (!id) return res.status(400).json({ error: "Pick a pay period." }); res.set("Cache-Control", "no-store"); res.json(await runReview(id)); });
 const runLocks = new Set();
@@ -242,7 +246,7 @@ app.post("/api/pay/run", requireOwner, async (req, res) => {
     }
     const fresh = loadDB(); fresh.runLog = fresh.runLog || [];
     fresh.runLog.unshift({ id: newId(), at: new Date().toISOString(), periodId, period: review.period ? review.period.name : null, approvedCorrections: Object.values(approve).reduce((t, a) => t + (Array.isArray(a) ? a.length : 0), 0), results }); fresh.runLog = fresh.runLog.slice(0, 200); saveDB(fresh);
-    res.json({ ok: results.every((r) => r.ok), results, skipped: review.shops.filter((x) => x.status !== "ready").map((x) => ({ locationName: x.locationName, status: x.status, reason: x.reason })), bonus: review.bonus });
+    res.json({ ok: results.every((r) => r.ok), results, skipped: review.shops.filter((x) => x.status !== "ready").map((x) => ({ locationName: x.locationName, status: x.status, reason: x.reason })), bonus: review.bonus, deduction: review.deduction });
   } finally { runLocks.delete(periodId); }
 });
 
@@ -260,6 +264,26 @@ app.post("/api/pay/bonus", requireOwner, async (req, res) => {
   const db = loadDB(); db.bonuses = db.bonuses || [];
   const rec = { id: newId(), personKey: person.key, personName: person.name, periodId: d.period.id, periodStart: d.period.start, periodEnd: d.period.end, amount, reason: b.reason, note, createdAt: new Date().toISOString() };
   db.bonuses.push(rec); saveDB(db); res.json({ ok: true, id: rec.id });
+});
+const DEDUCTION_REASONS = ["Advance or loan repayment", "Damage or loss", "Uniform or equipment", "Other"];
+// A deduction is taken OFF a person's combined check for one pay period. Same idea as a bonus: the owner's own list in this tracker, nothing is sent to the shops.
+app.post("/api/pay/deduction", requireOwner, async (req, res) => {
+  const b = req.body || {}, amount = Math.round(Number(b.amount) * 100) / 100, note = String(b.note || "").trim();
+  if (!isFinite(amount) || amount <= 0 || amount > 100000) return res.status(400).json({ error: "Enter a deduction amount above zero (no minus sign: it is taken off for you)." });
+  if (!DEDUCTION_REASONS.includes(b.reason)) return res.status(400).json({ error: "Pick a reason." });
+  if (note.length > 200) return res.status(400).json({ error: "Keep the note under 200 characters." });
+  if (b.reason === "Other" && !note) return res.status(400).json({ error: "Add a short note saying what the deduction is for." });
+  const wanted = String(b.periodId || ""), d = await peoplePay(wanted);
+  if (!d.period || (wanted && d.period.id !== wanted)) return res.status(400).json({ error: "Couldn't find that pay period. Check the Locations tab." });
+  const person = d.people.find((p) => p.key === b.personKey); if (!person) return res.status(400).json({ error: "Pick someone from the list." });
+  const db = loadDB(); db.deductions = db.deductions || [];
+  const rec = { id: newId(), personKey: person.key, personName: person.name, periodId: d.period.id, periodStart: d.period.start, periodEnd: d.period.end, amount, reason: b.reason, note, createdAt: new Date().toISOString() };
+  db.deductions.push(rec); saveDB(db); res.json({ ok: true, id: rec.id, willBeNegative: cents(person.combined.total - amount) < 0 });
+});
+app.delete("/api/pay/deduction/:id", requireOwner, (req, res) => {
+  const db = loadDB(), before = (db.deductions || []).length; db.deductions = (db.deductions || []).filter((x) => x.id !== req.params.id);
+  if (db.deductions.length === before) return res.status(404).json({ error: "That deduction isn't there any more." });
+  saveDB(db); res.json({ ok: true });
 });
 app.delete("/api/pay/bonus/:id", requireOwner, (req, res) => {
   const db = loadDB(), before = (db.bonuses || []).length; db.bonuses = (db.bonuses || []).filter((x) => x.id !== req.params.id);
@@ -330,24 +354,27 @@ app.get("/api/pay/export.csv", requireOwner, async (req, res) => {
     const d = await peoplePay(String(req.query.periodId || ""));
     const tag = d.period ? `${d.period.start}_${d.period.end}` : "";
     if (byLoc) {
-      rows = [["Location", "Person", "Role", "Pay type", "Base pay", "Upsell commission", "Walk-in commission", "Tips", "Adjustments", "Bonus", "Total"]];
+      rows = [["Location", "Person", "Role", "Pay type", "Base pay", "Upsell commission", "Walk-in commission", "Tips", "Adjustments", "Bonus", "Deduction", "Total"]];
       d.byLocation.forEach((l) => {
         if (!l.ok) { rows.push([l.locationName, l.needsUpdate ? "(not included: needs the latest tracker update)" : "(not included: couldn't reach it)"]); return; }
-        l.people.forEach((p) => rows.push([l.locationName, p.name, p.role, p.payType || "commission", p.base, p.upsellCommission, p.walkInCommission, p.tips, p.adjustments, "", p.total]));
-        rows.push([l.locationName, "SUBTOTAL", "", "", l.totals.base, l.totals.upsellCommission, l.totals.walkInCommission, l.totals.tips, l.totals.adjustments, "", l.totals.total]);
+        l.people.forEach((p) => rows.push([l.locationName, p.name, p.role, p.payType || "commission", p.base, p.upsellCommission, p.walkInCommission, p.tips, p.adjustments, "", "", p.total]));
+        rows.push([l.locationName, "SUBTOTAL", "", "", l.totals.base, l.totals.upsellCommission, l.totals.walkInCommission, l.totals.tips, l.totals.adjustments, "", "", l.totals.total]);
       });
       const ok = d.byLocation.filter((l) => l.ok), all = (f) => cents(ok.reduce((t, l) => t + l.totals[f], 0));
-      (d.bonuses || []).forEach((b) => rows.push(["BONUS", `${b.personName} (${b.reason}${b.note ? ": " + b.note : ""})`, "", "", "", "", "", "", "", b.amount, b.amount]));
-      rows.push(["ALL LOCATIONS", "TOTAL", "", "", all("base"), all("upsellCommission"), all("walkInCommission"), all("tips"), all("adjustments"), d.bonusTotal || "", cents(all("total") + (d.bonusTotal || 0))]);
+      (d.bonuses || []).forEach((b) => rows.push(["BONUS", `${b.personName} (${b.reason}${b.note ? ": " + b.note : ""})`, "", "", "", "", "", "", "", b.amount, "", b.amount]));
+      (d.deductions || []).forEach((b) => rows.push(["DEDUCTION", `${b.personName} (${b.reason}${b.note ? ": " + b.note : ""})`, "", "", "", "", "", "", "", "", -b.amount, -b.amount]));
+      rows.push(["ALL LOCATIONS", "TOTAL", "", "", all("base"), all("upsellCommission"), all("walkInCommission"), all("tips"), all("adjustments"), d.bonusTotal || "", d.deductionTotal ? -d.deductionTotal : "", cents(all("total") + (d.bonusTotal || 0) - (d.deductionTotal || 0))]);
       name = `payroll-by-location-techs-managers-${tag}`;
     } else {
-      rows = [["Person", "Location", "Role", "Pay type", "Base pay", "Upsell commission", "Walk-in commission", "Tips", "Adjustments", "Bonus", "Total"]];
+      rows = [["Person", "Location", "Role", "Pay type", "Base pay", "Upsell commission", "Walk-in commission", "Tips", "Adjustments", "Bonus", "Deduction", "Total"]];
       d.people.forEach((p) => {
-        p.locations.forEach((l) => rows.push([p.name, l.locationName, l.role, l.payType || "commission", l.base, l.upsellCommission, l.walkInCommission, l.tips, l.adjustments, "", l.total]));
-        (p.bonuses || []).forEach((b) => rows.push([p.name, `Bonus: ${b.reason}${b.note ? " (" + b.note + ")" : ""}`, "", "", "", "", "", "", "", b.amount, b.amount]));
-        if (p.locationCount > 1 || (p.bonuses || []).length) rows.push([p.name, "All locations", "", "", p.combined.base, p.combined.upsellCommission, p.combined.walkInCommission, p.combined.tips, p.combined.adjustments, p.combined.bonus || "", p.combined.total]);
+        p.locations.forEach((l) => rows.push([p.name, l.locationName, l.role, l.payType || "commission", l.base, l.upsellCommission, l.walkInCommission, l.tips, l.adjustments, "", "", l.total]));
+        (p.bonuses || []).forEach((b) => rows.push([p.name, `Bonus: ${b.reason}${b.note ? " (" + b.note + ")" : ""}`, "", "", "", "", "", "", "", b.amount, "", b.amount]));
+        (p.deductions || []).forEach((b) => rows.push([p.name, `Deduction: ${b.reason}${b.note ? " (" + b.note + ")" : ""}`, "", "", "", "", "", "", "", "", -b.amount, -b.amount]));
+        if (p.locationCount > 1 || (p.bonuses || []).length || (p.deductions || []).length) rows.push([p.name, "All locations", "", "", p.combined.base, p.combined.upsellCommission, p.combined.walkInCommission, p.combined.tips, p.combined.adjustments, p.combined.bonus || "", p.combined.deduction ? -p.combined.deduction : "", p.combined.total]);
       });
-      (d.bonuses || []).filter((b) => !b.matched).forEach((b) => rows.push([b.personName, `Bonus: ${b.reason}${b.note ? " (" + b.note + ")" : ""} (not matched to anyone right now)`, "", "", "", "", "", "", "", b.amount, b.amount]));
+      (d.bonuses || []).filter((b) => !b.matched).forEach((b) => rows.push([b.personName, `Bonus: ${b.reason}${b.note ? " (" + b.note + ")" : ""} (not matched to anyone right now)`, "", "", "", "", "", "", "", b.amount, "", b.amount]));
+      (d.deductions || []).filter((b) => !b.matched).forEach((b) => rows.push([b.personName, `Deduction: ${b.reason}${b.note ? " (" + b.note + ")" : ""} (not matched to anyone right now)`, "", "", "", "", "", "", "", "", -b.amount, -b.amount]));
       name = d.period ? `payroll-techs-managers-${tag}` : "payroll-techs-managers";
     }
   } else {
